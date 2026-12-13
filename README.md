@@ -1,789 +1,265 @@
+<div align="center">
 
-# Recurrent Depth Demo: Can a Small Transformer Think Longer?
+# Recurrent Depth · Beyond Fixed Layers
 
-A small-scale PyTorch experiment exploring whether a Transformer can gain useful reasoning capacity by **reusing the same layer multiple times**, rather than becoming deeper through additional unique layers.
+**Can a small Transformer benefit from thinking longer?**
 
-This project is inspired by the recurrent-depth approach presented in:
+An experimental study of weight sharing, test-time compute and algorithmic length generalization.
 
-> **Scaling up Test-Time Compute with Latent Reasoning: A Recurrent Depth Approach**  
-> Jonas Geiping et al., NeurIPS 2025
+![Python](https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white)
+![PyTorch](https://img.shields.io/badge/PyTorch-EE4C2C?style=flat-square&logo=pytorch&logoColor=white)
+![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MPS-526D82?style=flat-square)
+![Research](https://img.shields.io/badge/Research-Exploratory-287D79?style=flat-square)
 
-This repository is an **educational experiment inspired by the paper**, not a reproduction of the original work.
+[Architecture](#architecture) · [Results](#experimental-results) · [Failure analysis](#failure-analysis) · [Reproduce](#reproduce-the-experiment)
 
----
+| **50,000** | **+6.36 pp** | **1–8 loops** |
+| :---: | :---: | :---: |
+| Training examples | Moderate extrapolation gain over baseline | Evaluated recurrence range |
 
-## Motivation
-
-Modern neural networks are often improved by increasing model size:
-
-- more layers
-- more parameters
-- larger hidden dimensions
-
-But another possibility is to increase the amount of **computation** without proportionally increasing the number of stored parameters.
-
-Instead of:
-
-```text
-Layer 1
-  ↓
-Layer 2
-  ↓
-Layer 3
-  ↓
-Layer 4
-```
-
-we can reuse the same computation:
-
-```text
-Prelude
-   ↓
-Shared Block
-   ↓
-Shared Block
-   ↓
-Shared Block
-   ↓
-Shared Block
-   ↓
-Coda
-```
-
-The central question of this project is:
-
-> **Can a small model perform better on a structured reasoning task by repeatedly applying the same Transformer block?**
-
-A second question naturally follows:
-
-> **If recurrent computation helps, does increasing the number of loops at inference time continue improving performance?**
+</div>
 
 ---
 
-# Task: Balanced Parentheses Classification
+## Overview
 
-The model receives a sequence containing only:
+This small-scale PyTorch experiment investigates whether repeated application of a shared Transformer block improves structural reasoning without introducing a separate set of weights for every additional computation step.
 
-```text
-(
-)
+Inspired by *Scaling up Test-Time Compute with Latent Reasoning: A Recurrent Depth Approach* (Geiping et al., NeurIPS 2025), it compares a standard encoder-only Transformer with a recurrent-depth variant on balanced-parentheses classification. It is an independent educational experiment, not an official implementation or reproduction of the paper.
+
+> [!NOTE]
+> **Key finding:** recurrence improved moderate length extrapolation, but additional loops reduced accuracy and increased latency. Neither architecture reliably generalized to the longest sequences.
+
+## Architecture
+
+```mermaid
+flowchart TD
+    subgraph A[Standard Transformer]
+        direction TB
+        A0[Input and sinusoidal encoding] --> A1[Layer 1]
+        A1 --> A2[Layer 2]
+        A2 --> A3[Layer 3]
+        A3 --> A4[Layer 4]
+        A4 --> A5[CLS and linear classifier]
+    end
+    subgraph B[Recurrent-depth Transformer]
+        direction TB
+        B0[Input and sinusoidal encoding] --> B1[Prelude block]
+        B1 --> B2[Shared Transformer block]
+        B2 -->|Repeat with same weights| B2
+        B2 --> B3[Coda block]
+        B3 --> B4[Classifier]
+    end
+    classDef base fill:#dce7f1,stroke:#52789a,color:#182c40;
+    classDef recur fill:#dceee8,stroke:#378477,color:#183d37;
+    class A1,A2,A3,A4 base;
+    class B1,B2,B3 recur;
 ```
 
-and predicts whether the sequence is structurally balanced.
+The baseline uses four independently parameterized Transformer layers. The recurrent variant uses a prelude, one repeatedly executed shared block and a coda. The recurrent block executes a randomly selected 1–4 times during training; the same checkpoint is evaluated at 1, 2, 4, 6 and 8 loops.
 
-Examples:
+Both models use sinusoidal positional encoding to avoid untrained learned position embeddings confounding length extrapolation.
 
-```text
-(()())       → Balanced
-(()          → Unbalanced
-())(()       → Unbalanced
-((())())     → Balanced
-```
+## Experimental design
 
-A sequence is balanced when:
+### Task · Balanced parentheses
 
-1. the running number of closing parentheses never exceeds the number of opening parentheses;
-2. the final number of opening and closing parentheses is equal.
+The classifier determines whether a sequence has a nonnegative running bracket balance and ends with balance zero.
 
-For example:
+| Input | Target |
+| --- | --- |
+| `(()())` | Balanced |
+| `(()` | Unbalanced |
+| `())(()` | Unbalanced (hard negative) |
+| `((())())` | Balanced |
 
-```text
-())(()
-```
+Approximately 80% of unbalanced examples are hard negatives: the numbers of opening and closing parentheses match, but their order violates structural validity. This discourages a simple counting shortcut.
 
-has equal total numbers of `(` and `)`, but is still invalid:
+### Dataset
 
-```text
-Character:    (   )   )   (   (   )
-Balance:      1   0  -1   0   1   0
-                      ↑
-                   invalid
-```
+| Partition | Examples | Sequence length |
+| --- | ---: | --- |
+| Training | 50,000 | 8–32 |
+| Validation | 5,000 | 8–32 |
+| In-distribution test | 5,000 | 8–32 |
+| Moderate extrapolation | 5,000 | 40–64 |
+| Hard extrapolation | 5,000 | 80–128 |
 
-This makes the task useful for testing structural reasoning.
+Training examples are approximately evenly divided between balanced and unbalanced classes.
 
----
+### Training configuration
 
-# Preventing an Easy Shortcut
+| Setting | Value |
+| --- | --- |
+| Baseline embedding dimension | 128 |
+| Baseline attention heads | 4 |
+| Baseline feed-forward dimension | 256 |
+| Baseline layers / dropout | 4 / 0.1 |
+| Optimizer | AdamW |
+| Learning rate / weight decay | 3e-4 / 1e-4 |
+| Batch size / epochs | 128 / 10 |
+| Gradient clipping | 1.0 |
+| Objective | CrossEntropyLoss |
+| Hardware | MacBook Air M4, 16 GB unified memory, PyTorch MPS |
 
-An important part of the dataset design was preventing the model from simply learning:
+Core training settings were shared where practical. No cloud GPU was required.
 
-```python
-number_of_open_parentheses == number_of_close_parentheses
-```
+## Experimental results
 
-Approximately 80% of the unbalanced examples were therefore generated as **hard negatives**.
+### Baseline vs. best observed recurrent configuration
 
-These sequences contain equal numbers of opening and closing parentheses but are structurally invalid.
+![Baseline vs recurrent](results/figures/03_baseline_vs_recurrent.png)
 
-Example:
+| Test length | Standard Transformer | Best recurrent | Loops | Difference (pp) |
+| --- | ---: | ---: | ---: | ---: |
+| 8–32 | **99.32%** | 98.66% | 2 | -0.66 |
+| 40–64 | 55.74% | **62.10%** | 1 | +6.36 |
+| 80–128 | 50.26% | **51.32%** | 2 | +1.06 |
 
-```text
-())(()
-```
+Best validation accuracy: 99.22% for the baseline and 98.64% for the recurrent model. The best observed test configurations above are descriptive comparisons, not independently validated loop-selection policies.
 
-contains:
+### Accuracy as recurrence increases
 
-```text
-3 opening parentheses
-3 closing parentheses
-```
+![Accuracy vs loops](results/figures/01_accuracy_vs_loops.png)
 
-but is still unbalanced.
+| Loops | Length 8–32 | Length 40–64 | Length 80–128 |
+| ---: | ---: | ---: | ---: |
+| 1 | 98.18% | **62.10%** | 51.02% |
+| 2 | **98.66%** | 61.64% | **51.32%** |
+| 4 | 98.64% | 58.92% | 50.82% |
+| 6 | 98.60% | 57.82% | 50.32% |
+| 8 | 98.60% | 57.50% | 50.30% |
 
-The model therefore has to learn something about sequence structure rather than relying only on character counts.
+More recurrence was not automatically beneficial. Moderate extrapolation accuracy declined by 4.60 percentage points from one to eight loops; six and eight loops also exceed the training recurrence range.
 
----
+### Compute–accuracy trade-off
 
-# Dataset
+![Latency vs loops](results/figures/02_latency_vs_loops.png)
 
-Training data:
+| Loops | Accuracy (40–64) | Approx. latency/example |
+| ---: | ---: | ---: |
+| 1 | 62.10% | 0.306 ms |
+| 2 | 61.64% | 0.380 ms |
+| 4 | 58.92% | 0.538 ms |
+| 6 | 57.82% | 0.692 ms |
+| 8 | 57.50% | 0.854 ms |
 
-```text
-50,000 examples
-Sequence lengths: 8–32
-Approximately 50% balanced
-Approximately 50% unbalanced
-```
+Eight loops incurred approximately 2.79× the latency of one loop in this experiment, while yielding lower accuracy. These measurements compare recurrent configurations using the same synchronized evaluation procedure. A strict baseline-versus-recurrent latency comparison requires rerunning the baseline under that procedure.
 
-Validation data:
+## Failure analysis
 
-```text
-5,000 examples
-Sequence lengths: 8–32
-```
+![Balanced vs unbalanced](results/figures/06_balanced_vs_unbalanced.png)
 
-Three independent test sets were used:
+Class-specific accuracy for sequence lengths 40–64:
 
-| Test set | Sequence length | Purpose |
-|---|---:|---|
-| In-distribution | 8–32 | Familiar difficulty |
-| Moderate extrapolation | 40–64 | Longer unseen sequences |
-| Hard extrapolation | 80–128 | Strong length generalization |
-
-Each test set contains 5,000 examples.
-
----
-
-# Models
-
-## Model A — Standard Transformer Baseline
-
-The baseline is a small encoder-only Transformer.
-
-Architecture:
-
-```text
-Input
-  ↓
-Token Embeddings
-  +
-Sinusoidal Positional Encoding
-  ↓
-Transformer Layer 1
-  ↓
-Transformer Layer 2
-  ↓
-Transformer Layer 3
-  ↓
-Transformer Layer 4
-  ↓
-CLS Representation
-  ↓
-Linear Classifier
-  ↓
-Balanced / Unbalanced
-```
-
-Configuration:
-
-```text
-Embedding dimension:     128
-Attention heads:         4
-Transformer layers:      4
-Feed-forward dimension:  256
-Dropout:                 0.1
-```
-
-Each Transformer layer has its **own independent weights**.
-
----
-
-## Model B — Recurrent-Depth Transformer
-
-The recurrent model instead contains:
-
-```text
-Input
-  ↓
-Prelude Block
-  ↓
-Shared Transformer Block
-  ↓
-Shared Transformer Block
-  ↓
-...
-  ↓
-Coda Block
-  ↓
-Classifier
-```
-
-The important difference is that the middle Transformer block is defined only once.
-
-Its parameters are reused each time it is executed.
-
-Conceptually:
-
-```text
-Shared Block at loop 1
-        =
-Shared Block at loop 2
-        =
-Shared Block at loop 3
-        =
-Shared Block at loop 4
-```
-
-The model therefore trades **parameter count for additional computation**.
-
-During training, the recurrent block was randomly executed between:
-
-```text
-1–4 loops
-```
-
-During evaluation, the same trained model was tested using:
-
-```text
-1
-2
-4
-6
-8
-```
-
-loops.
-
-The 6- and 8-loop configurations therefore use more recurrent steps than the model encountered during training.
-
----
-
-# Positional Encoding
-
-Both models use **sinusoidal positional encoding** rather than learned positional embeddings.
-
-This was important because the models are trained only on sequences up to length 32 but tested on sequences as long as 128.
-
-Using learned positional embeddings would leave many test-time position vectors effectively untrained, introducing an unnecessary confounding factor.
-
----
-
-# Training
-
-Both architectures use the same core training configuration where practical:
-
-```text
-Optimizer:         AdamW
-Learning rate:     3e-4
-Weight decay:      1e-4
-Batch size:        128
-Epochs:            10
-Gradient clipping: 1.0
-Loss:              CrossEntropyLoss
-```
-
-The experiments were run locally on:
-
-```text
-MacBook Air M4
-16 GB unified memory
-PyTorch MPS backend
-```
-
-No cloud GPU was required.
-
----
-
-# Training Results
-
-The ordinary Transformer reached a best validation accuracy of:
-
-```text
-99.22%
-```
-
-The recurrent-depth model reached a best validation accuracy of:
-
-```text
-98.64%
-```
-
-The recurrent model showed more variation during training because different batches were evaluated through different recurrent depths.
-
----
-
-# Test Results
-
-## Baseline
-
-| Sequence length | Accuracy |
-|---|---:|
-| 8–32 | **99.32%** |
-| 40–64 | **55.74%** |
-| 80–128 | **50.26%** |
-
-The baseline performed extremely well on sequences similar to the training distribution, but performance dropped sharply as sequence length increased.
-
----
-
-# Recurrent-Depth Results
-
-## Accuracy by number of loops
-
-### Length 8–32
-
-| Loops | Accuracy |
-|---:|---:|
-| 1 | 98.18% |
-| 2 | **98.66%** |
-| 4 | 98.64% |
-| 6 | 98.60% |
-| 8 | 98.60% |
-
-The baseline remained slightly better on the familiar distribution.
-
----
-
-### Length 40–64
-
-| Loops | Accuracy |
-|---:|---:|
-| 1 | **62.10%** |
-| 2 | 61.64% |
-| 4 | 58.92% |
-| 6 | 57.82% |
-| 8 | 57.50% |
-
-This was the most interesting extrapolation result.
-
-The recurrent architecture reached:
-
-```text
-62.10%
-```
-
-compared with:
-
-```text
-55.74%
-```
-
-for the ordinary Transformer.
-
-However, increasing the number of recurrent loops did **not** continue improving performance.
-
-Instead, performance gradually declined.
-
----
-
-### Length 80–128
-
-| Loops | Accuracy |
-|---:|---:|
-| 1 | 51.02% |
-| 2 | **51.32%** |
-| 4 | 50.82% |
-| 6 | 50.32% |
-| 8 | 50.30% |
-
-At the hardest extrapolation range, both models were essentially near chance performance.
-
-This suggests that recurrent depth alone was not sufficient to produce robust algorithmic length generalization.
-
----
-
-# Baseline vs Best Recurrent Configuration
-
-| Sequence length | Baseline | Best recurrent | Best loop count |
-|---|---:|---:|---:|
-| 8–32 | **99.32%** | 98.66% | 2 |
-| 40–64 | 55.74% | **62.10%** | 1 |
-| 80–128 | 50.26% | **51.32%** | 2 |
-
-The recurrent model therefore showed its clearest benefit under **moderate distribution shift**, rather than on the original training distribution or extreme extrapolation.
-
----
-
-# More Computation Was Not Always Better
-
-One of the central questions was whether a trained recurrent model could simply be given more inference-time computation.
-
-For sequences of length 40–64:
-
-```text
-1 loop  → 62.10%
-2 loops → 61.64%
-4 loops → 58.92%
-6 loops → 57.82%
-8 loops → 57.50%
-```
-
-The result was therefore not:
-
-```text
-more loops → better reasoning
-```
-
-Instead, the experiment suggests that the model learned a recurrent transformation that was useful only within a limited compute regime.
-
-Additional recurrent steps could eventually hurt performance.
-
----
-
-# Failure Analysis
-
-Looking only at overall accuracy hides an interesting pattern.
-
-For sequences of length 40–64:
-
-| Loops | Balanced accuracy | Unbalanced accuracy |
-|---:|---:|---:|
+| Loops | Balanced sequences | Unbalanced sequences |
+| ---: | ---: | ---: |
 | 1 | 30.24% | 93.96% |
 | 2 | 29.12% | 94.16% |
 | 4 | 23.28% | 94.56% |
 | 6 | 20.76% | 94.88% |
 | 8 | 20.12% | 94.88% |
 
-The model remains very strong at recognizing unbalanced long sequences.
+The main failure mode is identifying valid long sequences rather than rejecting invalid ones. Hard-negative accuracy remains relatively high despite the overall decline. A possible explanation is that repeated processing reinforces an invalid-sequence prediction for unfamiliar inputs; this remains a hypothesis, not a demonstrated latent-state mechanism.
 
-Its primary failure is recognizing **valid balanced sequences**.
+<details>
+<summary>Additional experimental figures</summary>
 
-As recurrent depth increases, this imbalance becomes stronger.
+### Hard-negative accuracy
 
-One possible interpretation is that repeated recurrent processing reinforces an internal signal that unfamiliar long sequences are invalid.
+![Hard negative accuracy](results/figures/04_hard_negative_accuracy.png)
 
-This is only a hypothesis—the current experiment does not inspect the internal latent representations deeply enough to establish the mechanism.
+### Training curves
 
----
+![Training curves](results/figures/05_training_curves.png)
 
-# Hard-Negative Results
+</details>
 
-The experiment also tracks examples where opening and closing parentheses occur in equal numbers.
+## Reproduce the experiment
 
-These examples cannot be solved using simple character counting.
-
-Interestingly, hard-negative accuracy remained relatively high even when overall long-sequence accuracy deteriorated.
-
-This reinforces the observation that the main extrapolation failure is not simply detecting malformed inputs.
-
-The model struggles specifically with recognizing long **valid structures**.
-
----
-
-# Latency Trade-Off
-
-Increasing recurrent depth also increases inference cost.
-
-For sequences of length 40–64:
-
-| Loops | Latency per example |
-|---:|---:|
-| 1 | ~0.306 ms |
-| 2 | ~0.380 ms |
-| 4 | ~0.538 ms |
-| 6 | ~0.692 ms |
-| 8 | ~0.854 ms |
-
-So recurrent depth demonstrates the expected trade-off:
-
-```text
-fewer unique parameters
-        ↕
-more sequential computation
-```
-
-The important result is that this extra computation was not always accompanied by higher accuracy.
-
-> Note: recurrent loop-to-loop latency comparisons use the same synchronized evaluation procedure. Baseline latency should be rerun with the same timing methodology before making a strict baseline-vs-recurrent latency comparison.
-
----
-
-# Results Visualization
-
-The repository generates several figures directly from the saved experimental JSON files.
-
-No manually entered or artificial performance values are used in the plotting script.
-
-### Baseline vs Best Recurrent Model
-
-![Baseline vs recurrent](results/figures/03_baseline_vs_recurrent.png)
-
-### Accuracy vs Recurrent Loops
-
-![Accuracy vs loops](results/figures/01_accuracy_vs_loops.png)
-
-### Failure Analysis
-
-![Balanced vs unbalanced](results/figures/06_balanced_vs_unbalanced.png)
-
-Additional figures include:
-
-```text
-02_latency_vs_loops.png
-04_hard_negative_accuracy.png
-05_training_curves.png
-```
-
----
-
-# Project Structure
-
-```text
-recurrent-depth-demo/
-│
-├── data/
-│   ├── generate_parentheses.py
-│   ├── dataset.py
-│   │
-│   └── generated/
-│       ├── train.csv
-│       ├── validation.csv
-│       ├── test_in_distribution.csv
-│       ├── test_extrapolation_40_64.csv
-│       └── test_extrapolation_80_128.csv
-│
-├── models/
-│   ├── baseline_transformer.py
-│   └── recurrent_transformer.py
-│
-├── train.py
-├── train_recurrent.py
-│
-├── evaluate.py
-├── evaluate_recurrent.py
-│
-├── visualize_results.py
-│
-├── results/
-│   ├── baseline/
-│   ├── recurrent/
-│   └── figures/
-│
-└── README.md
-```
-
----
-
-# Installation
-
-Python 3.12 is recommended.
-
-Create a virtual environment:
+Python 3.12 is recommended. The commands below follow the existing project documentation; a clean-environment execution check and locked dependencies remain future work.
 
 ```bash
+git clone https://github.com/helia-mirhosseini/recurrent-depth-demo.git
+cd recurrent-depth-demo
 python3 -m venv .venv
 source .venv/bin/activate
-```
-
-Install dependencies:
-
-```bash
 python -m pip install --upgrade pip
 python -m pip install torch numpy pandas matplotlib
 ```
 
-On Apple Silicon, verify that PyTorch can access Metal:
+On Apple Silicon, check MPS availability:
 
 ```bash
 python -c "import torch; print(torch.backends.mps.is_available())"
 ```
 
-Expected output:
-
-```text
-True
-```
-
----
-
-# Running the Experiment
-
-## 1. Generate the dataset
+Run the experiment in order:
 
 ```bash
 python data/generate_parentheses.py
-```
-
----
-
-## 2. Train the standard Transformer
-
-```bash
 python train.py
-```
-
-Results are saved under:
-
-```text
-results/baseline/
-```
-
----
-
-## 3. Evaluate the baseline
-
-```bash
 python evaluate.py
-```
-
-This evaluates:
-
-```text
-8–32
-40–64
-80–128
-```
-
----
-
-## 4. Train the recurrent-depth model
-
-```bash
 python train_recurrent.py
-```
-
-During training, the shared block is randomly executed between 1 and 4 times.
-
----
-
-## 5. Evaluate recurrent depth
-
-```bash
 python evaluate_recurrent.py
-```
-
-The same trained checkpoint is evaluated with:
-
-```text
-1
-2
-4
-6
-8
-```
-
-recurrent loops.
-
----
-
-## 6. Generate figures
-
-```bash
 python visualize_results.py
 ```
 
-Plots are saved under:
+Baseline and recurrent outputs are stored under `results/baseline/` and `results/recurrent/`. Figures are generated from saved experiment JSON files and written to `results/figures/`.
+
+<details>
+<summary>Repository structure</summary>
 
 ```text
-results/figures/
+recurrent-depth-demo/
+├── data/
+│   ├── generate_parentheses.py
+│   ├── dataset.py
+│   └── generated/
+├── models/
+│   ├── baseline_transformer.py
+│   └── recurrent_transformer.py
+├── train.py
+├── train_recurrent.py
+├── evaluate.py
+├── evaluate_recurrent.py
+├── visualize_results.py
+├── results/
+│   ├── baseline/
+│   ├── recurrent/
+│   └── figures/
+└── README.md
 ```
 
----
+</details>
 
-# Main Takeaways
+## Conclusions & limitations
 
-This small experiment produced three main observations.
+- Weight sharing offers a parameter/computation trade-off, but this experiment does not quantify parameter savings or establish compute-matched superiority.
+- Recurrent depth improved moderate extrapolation in this run, not robust algorithmic generalization: both models approached chance at lengths 80–128.
+- Extra inference steps can reduce rather than improve accuracy.
+- Results are based on a single primary training seed and a narrow synthetic task; the architectures are much smaller than modern language models.
+- The models are not perfectly compute-matched, and latent-state dynamics were not directly analyzed.
 
-### 1. Recurrent depth can offer a useful parameter/computation trade-off
+## Research & engineering roadmap
 
-The recurrent architecture reuses one Transformer block rather than storing a separate parameter set for every additional processing step.
+- [ ] Add a dependency manifest, automated tests and CI.
+- [ ] Repeat experiments with at least three seeds; report mean and standard deviation.
+- [ ] Match parameter and compute budgets and synchronize baseline latency measurement.
+- [ ] Test wider recurrence-training ranges and adaptive halting.
+- [ ] Analyze hidden-state convergence, drift and prediction changes across loops.
+- [ ] Evaluate additional structured reasoning tasks and stronger length-generalization mechanisms.
 
-It showed better performance than the baseline under moderate sequence-length extrapolation.
+## Inspiration
 
-### 2. More test-time compute is not automatically better
+Geiping et al., *Scaling up Test-Time Compute with Latent Reasoning: A Recurrent Depth Approach*, NeurIPS 2025 (as cited in the original repository documentation).
 
-Increasing recurrent loops beyond the useful operating regime reduced accuracy.
-
-The model needs to learn an iterative transformation that remains useful when repeatedly applied.
-
-Simply executing the same computation for longer is not equivalent to gaining additional reasoning ability.
-
-### 3. Recurrence alone did not solve length generalization
-
-Both models collapsed toward chance-level performance for sequences of length 80–128.
-
-This suggests that robust algorithmic extrapolation requires more than simple weight sharing and repeated computation.
-
----
-
-# Limitations
-
-This is deliberately a small educational experiment.
-
-Important limitations include:
-
-- the current results are from a single primary training seed;
-- the task is synthetic and highly constrained;
-- the architectures are tiny compared with modern language models;
-- recurrent depth and baseline compute are not perfectly matched;
-- the recurrent model was trained only with 1–4 loops;
-- 6- and 8-loop inference therefore represents out-of-training-range recurrence;
-- the experiment does not directly inspect latent-state dynamics;
-- no claim is made that these results reproduce the behavior observed in large recurrent-depth language models.
-
-The results should therefore be interpreted as a controlled demonstration of the underlying architectural idea rather than evidence about large-scale language-model reasoning.
+This repository is an independent educational experiment, not an official implementation or reproduction of the original work.
 
 ---
 
-# Future Work
+<div align="center">
 
-Possible extensions include:
+Efficient AI · Experimental deep learning · [Helia Mirhosseini](https://github.com/helia-mirhosseini)
 
-1. running at least three random seeds and reporting mean ± standard deviation;
-2. testing additional structured reasoning tasks;
-3. training explicitly with larger recurrence ranges;
-4. adding adaptive halting rather than manually selecting loop counts;
-5. examining hidden-state changes across recurrent steps;
-6. measuring whether representations converge or drift as recurrence increases;
-7. testing architectures with stronger length-generalization mechanisms;
-8. matching baseline and recurrent models more carefully by compute budget;
-9. analyzing individual examples that change prediction as additional loops are introduced.
-
-One especially interesting direction is to study whether the latent representation approaches a stable state across recurrent iterations.
-
----
-
-# Inspiration
-
-This project was inspired by:
-
-**Scaling up Test-Time Compute with Latent Reasoning: A Recurrent Depth Approach**
-
-Jonas Geiping et al.  
-NeurIPS 2025
-
-The original work investigates recurrent-depth language models at a vastly larger scale and explores how additional recurrent computation can be used as test-time compute.
-
-This repository explores the architectural idea in a deliberately small and interpretable setting.
-
----
-
-# Disclaimer
-
-This repository is intended for educational and exploratory research purposes.
-
-It is **not an official implementation or reproduction** of the original recurrent-depth paper.
-
----
-
-## Author
-
-**Helia Mirhosseini**
-
-If you found the experiment interesting, feel free to explore the code, reproduce the results, or experiment with different recurrent-depth configurations.
-```
-
-The numbers in the README match the experimental files you generated: the baseline achieved **99.32%, 55.74%, and 50.26%** across the three test ranges, respectively.    The recurrent tables likewise use your recorded 1/2/4/6/8-loop measurements rather than fabricated examples.  
-
-One thing I'd add before publishing the repository is a small **`requirements.txt`** as well, because that makes the GitHub project much easier for other people to reproduce.
+</div>
